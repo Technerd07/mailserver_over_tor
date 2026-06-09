@@ -1,0 +1,166 @@
+@startuml Private_Mail_Server_Tor_Architecture
+!theme plain
+skinparam backgroundColor #FAFAFA
+skinparam defaultFontName Arial
+skinparam defaultFontSize 12
+skinparam ArrowColor #555555
+skinparam ArrowThickness 1.5
+skinparam shadowing false
+skinparam roundcorner 8
+skinparam linetype ortho
+
+skinparam node {
+    BackgroundColor #F5F5F5
+    BorderColor #999999
+    FontColor #222222
+}
+
+skinparam rectangle {
+    BackgroundColor #F9F9F9
+    BorderColor #AAAAAA
+    FontColor #222222
+    BorderThickness 1
+}
+
+skinparam component {
+    BackgroundColor #EFF6FF
+    BorderColor #3B82F6
+    FontColor #1E3A5F
+}
+
+skinparam database {
+    BackgroundColor #F0FDF4
+    BorderColor #22C55E
+    FontColor #14532D
+}
+
+skinparam cloud {
+    BackgroundColor #F5F3FF
+    BorderColor #7C3AED
+    FontColor #3B0764
+}
+
+' ──────────────────────────────────────────────────────────────
+' CLIENTS
+' ──────────────────────────────────────────────────────────────
+package "Clients  (any machine with Tor)" #EEF2FF {
+
+    node "NeoMutt" as NeoMutt {
+        [IMAP  → SOCKS5 :9050] as nm_imap
+        [SMTP  → SOCKS5 :9050] as nm_smtp
+    }
+
+    node "Browser  (Tor Browser)" as TorBrowser {
+        [HTTPS → SOCKS5 :9150] as tb_https
+    }
+
+    node "Thunderbird  (+ SOCKS5)" as Thunderbird {
+        [IMAP  → SOCKS5 :9050] as tb_imap
+        [SMTP  → SOCKS5 :9050] as tb_smtp
+    }
+}
+
+' ──────────────────────────────────────────────────────────────
+' TOR NETWORK
+' ──────────────────────────────────────────────────────────────
+cloud "Tor network  (3-hop encrypted circuit)" as TorCloud #F5F3FF {
+
+    rectangle "Guard relay\n(Knows client IP, not destination)" as Guard #EDE9FE
+    rectangle "Middle relay\n(Knows neither end)" as Middle #EDE9FE
+    rectangle "Rendezvous point\n(No clearnet exit — onion only)" as Rendezvous #EDE9FE
+
+    Guard  -right-> Middle     : "AES layer 3"
+    Middle -right-> Rendezvous : "AES layer 2"
+
+    note bottom of Rendezvous
+        V3 Hidden Service (ED25519)
+        56-char .onion — self-authenticating
+        Server publishes intro points to HSDir
+        Client and server meet at rendezvous
+        No relay sees both IP and .onion
+    end note
+}
+
+' ──────────────────────────────────────────────────────────────
+' SERVER
+' ──────────────────────────────────────────────────────────────
+package "Server  (no open ports — no domain — no VPS required)" #F0FDF4 {
+
+    ' ── Tor daemon ──
+    rectangle "Tor daemon\n─────────────────────────────────────\nHiddenServiceVersion 3\n:25  → 127.0.0.1:25   SMTP internal\n:587 → 127.0.0.1:587  SMTP submission\n:993 → 127.0.0.1:993  IMAPS\n:443 → 127.0.0.1:443  HTTPS webmail" as TorDaemon #D1FAE5
+
+    ' ── Nginx ──
+    rectangle "Nginx reverse proxy  (:443)\n────────────────────────────────────────────\nSelf-signed TLS cert  (RSA 4096 · TLSv1.2+)\nX-Frame-Options: DENY\nReferrer-Policy: no-referrer\nX-Content-Type-Options: nosniff\nserver_tokens off\nLocation /data → deny all\nPHP-FPM socket → RainLoop" as Nginx #FEF9C3
+
+    ' ── RainLoop ──
+    component "RainLoop webmail\n/var/www/rainloop\n─────────────────\nIMAP host: 127.0.0.1:993\nSMTP host: 127.0.0.1:587\nPHP · config.json" as RainLoop
+
+    ' ── Postfix ──
+    rectangle "Postfix MTA\n─────────────────────────────────────\ninet_interfaces = loopback-only\nvirtual_mailbox_domains = internal\nSASL auth via Dovecot socket\nsmtpd_milters → ClamAV\nOpen relay disabled\nNo external SMTP delivery" as Postfix #FEF9C3
+
+    ' ── Dovecot ──
+    component "Dovecot IMAPS\nlisten: 127.0.0.1\n─────────────────\nPasswd-file auth (SHA512-CRYPT)\nSSL required · TLSv1.2+\nmail_location = Maildir\nSASL socket → Postfix" as Dovecot
+
+    ' ── ClamAV ──
+    rectangle "ClamAV milter\nUnix socket · on-arrival scan\nOnInfected Reject\nFreshClam auto-update" as ClamAV #FEE2E2
+
+    ' ── Fail2Ban ──
+    rectangle "Fail2Ban\nWatches /var/log/mail.log\nPostfix-auth jail · Dovecot jail\nmaxretry 3–5 · bantime 1–24h" as Fail2Ban #FEE2E2
+
+    ' ── Maildir ──
+    database "Maildir storage\n/var/mail/vhosts/internal/\nalice/  bob/  admin/\nvmail:vmail (uid/gid 5000)" as Maildir
+
+    ' ── TLS cert ──
+    rectangle "Self-signed cert\n/etc/ssl/mail/\nmail.crt  +  mail.key\nShared by Nginx + Dovecot" as TLSCert #E0F2FE
+
+    ' ── wiring ──
+    TorDaemon -down-> Nginx    : "127.0.0.1:443"
+    TorDaemon -down-> Postfix  : "127.0.0.1:25 / :587"
+    TorDaemon -down-> Dovecot  : "127.0.0.1:993"
+
+    Nginx     -down-> RainLoop : "PHP-FPM"
+    RainLoop  -down-> Postfix  : "SMTP :587"
+    RainLoop  -down-> Dovecot  : "IMAP :993"
+
+    Postfix   -right-> ClamAV  : "milter socket"
+    Postfix   -down-> Maildir  : "virtual delivery (Maildir write)"
+    Dovecot   -down-> Maildir  : "Maildir read"
+    Dovecot   -up-> Postfix    : "SASL auth socket"
+
+    TLSCert   -up-> Nginx      : "ssl_cert / ssl_key"
+    TLSCert   -up-> Dovecot    : "ssl_cert / ssl_key"
+
+    Fail2Ban  -up-> Postfix    : "monitors auth log"
+    Fail2Ban  -up-> Dovecot    : "monitors auth log"
+}
+
+' ──────────────────────────────────────────────────────────────
+' CONNECTIONS
+' ──────────────────────────────────────────────────────────────
+NeoMutt     -down-> Guard : "SOCKS5 :9050\n(E2E encrypted)"
+TorBrowser  -down-> Guard : "SOCKS5 :9150\n(E2E encrypted)"
+Thunderbird -down-> Guard : "SOCKS5 :9050\n(E2E encrypted)"
+
+Rendezvous  -down-> TorDaemon : "Onion circuit\n(:25 / :587 / :993 / :443)"
+
+' ──────────────────────────────────────────────────────────────
+' LEGEND
+' ──────────────────────────────────────────────────────────────
+legend right
+    | <#EDE9FE>   | Tor relay (no IP visibility)     |
+    | <#D1FAE5>   | Tor hidden service daemon         |
+    | <#FEF9C3>   | MTA / proxy (Postfix / Nginx)     |
+    | <#EFF6FF>   | Application layer                 |
+    | <#FEE2E2>   | Security layer (ClamAV / F2B)     |
+    | <#F0FDF4>   | Storage (Maildir)                 |
+    | <#E0F2FE>   | TLS certificate                   |
+    ----
+    All services bind 127.0.0.1 only.
+    No open inbound ports on host.
+    No domain, no VPS, no ISP cooperation needed.
+    Server IP is never disclosed to any relay or client.
+endlegend
+
+title Private Mail Server — Tor V3 Hidden Service\nPostfix + Dovecot + RainLoop + ClamAV + Fail2Ban\nOct 2024 – Dec 2024
+
+@enduml
